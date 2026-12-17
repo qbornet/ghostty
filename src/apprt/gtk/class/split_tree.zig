@@ -215,10 +215,25 @@ pub const SplitTree = extern struct {
         parent_: ?*Surface,
         overrides: Overrides,
     ) Allocator.Error!void {
+        _ = try self.newSplitWithOptions(direction, parent_, overrides, true, null);
+    }
+
+    /// IPC may split an explicit leaf without moving the active focus.
+    /// Returns a borrowed surface owned by the tree.
+    pub fn newSplitWithOptions(
+        self: *Self,
+        direction: Surface.Tree.Split.Direction,
+        parent_: ?*Surface,
+        overrides: Overrides,
+        focus: bool,
+        target: ?Surface.Tree.Node.Handle,
+    ) Allocator.Error!*Surface {
         const alloc = Application.default().allocator();
 
         // Create our new surface.
         const surface: *Surface = .new(.{
+            .pane_id = overrides.pane_id,
+            .initial_focus = focus,
             .command = overrides.command,
             .shell_integration = overrides.shell_integration,
             .working_directory = overrides.working_directory,
@@ -241,22 +256,21 @@ pub const SplitTree = extern struct {
         var single_tree = try Surface.Tree.init(alloc, surface);
         defer single_tree.deinit();
 
-        // We want to move our focus to the new surface no matter what.
+        // Preserve the last focused surface unless focus was requested.
         // But we need to be careful to restore state if we fail.
         const old_last_focused = self.private().last_focused.get();
         defer if (old_last_focused) |v| v.unref(); // unref strong ref from get
-        self.private().last_focused.set(surface);
+        if (focus) self.private().last_focused.set(surface);
         errdefer self.private().last_focused.set(old_last_focused);
 
         // If we have no tree yet, then this becomes our tree and we're done.
         const old_tree = self.getTree() orelse {
             self.setTree(&single_tree);
-            return;
+            return surface;
         };
 
-        // The handle we create the split relative to. Today this is the active
-        // surface but this might be the handle of the given parent if we want.
-        const handle = self.getActiveSurfaceHandle() orelse .root;
+        // IPC can target a leaf explicitly; bindings use the active surface.
+        const handle = target orelse self.getActiveSurfaceHandle() orelse .root;
 
         // Create our split!
         var new_tree = try old_tree.split(
@@ -274,6 +288,7 @@ pub const SplitTree = extern struct {
 
         // Replace our tree
         self.setTree(&new_tree);
+        return surface;
     }
 
     pub fn resize(
@@ -348,6 +363,19 @@ pub const SplitTree = extern struct {
         }
 
         return null;
+    }
+
+    /// Focus a known leaf, including one awaiting the next GTK layout pass.
+    pub fn focusSurface(self: *Self, surface: *Surface) void {
+        const tree = self.getTree() orelse return;
+        _ = tree.locate(surface) orelse return;
+        self.private().last_focused.set(surface);
+        if (tree.zoomed != null) {
+            tree.zoom(null);
+            self.as(gobject.Object).notifyByPspec(properties.tree.impl.param_spec);
+            self.as(gobject.Object).notifyByPspec(properties.@"is-zoomed".impl.param_spec);
+        }
+        surface.grabFocus();
     }
 
     /// Move focus from the currently focused surface to the given

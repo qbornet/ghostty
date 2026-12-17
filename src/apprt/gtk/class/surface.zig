@@ -588,6 +588,7 @@ pub const Surface = extern struct {
     };
 
     const Private = struct {
+        pane_id: u64 = 0,
         /// The configuration that this surface is using.
         config: ?*Config = null,
 
@@ -786,12 +787,18 @@ pub const Surface = extern struct {
         });
         const alloc = Application.default().allocator();
         const priv: *Private = self.private();
+        priv.pane_id = overrides.pane_id orelse @import("../ipc/panes.zig").newId();
+        priv.focused = overrides.initial_focus;
         priv.overrides = .{
             .command = if (overrides.command) |c| c.clone(alloc) catch null else null,
             .shell_integration = overrides.shell_integration,
             .working_directory = if (overrides.working_directory) |wd| alloc.dupeSentinel(u8, wd, 0) catch null else null,
         };
         return self;
+    }
+
+    pub fn paneId(self: *Self) u64 {
+        return self.private().pane_id;
     }
 
     pub fn core(self: *Self) ?*CoreSurface {
@@ -3664,7 +3671,7 @@ pub const Surface = extern struct {
 
         // Properties that can impact surface init
         if (priv.font_size_request) |size| config.@"font-size" = size.points;
-        if (priv.pwd) |pwd| {
+        if (if (priv.overrides.working_directory == null) priv.pwd else null) |pwd| {
             const config_alloc = config.arenaAlloc();
             var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, pwd) };
             try wd_val.finalize(config_alloc);
@@ -3681,12 +3688,13 @@ pub const Surface = extern struct {
         });
 
         // Initialize the surface
-        surface.init(
+        surface.initWithId(
             alloc,
             &config,
             app.core(),
             app.rt(),
             &priv.rt_surface,
+            priv.pane_id,
         ) catch |err| {
             log.warn("failed to initialize surface err={}", .{err});
             return error.SurfaceError;

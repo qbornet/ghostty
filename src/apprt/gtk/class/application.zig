@@ -168,6 +168,7 @@ pub const Application = extern struct {
     };
 
     const Private = struct {
+        pane_ipc_registration: c_uint = 0,
         /// The apprt App. This is annoying that we need this it'd be
         /// nicer to just make THIS the apprt app but the current libghostty
         /// API doesn't allow that.
@@ -1350,6 +1351,8 @@ pub const Application = extern struct {
             self.as(gio.Application).getDbusConnection(),
         );
 
+        self.private().pane_ipc_registration = @import("../ipc/panes.zig").register(self);
+
         // Setup our event loop
         self.startupXev();
 
@@ -1560,6 +1563,12 @@ pub const Application = extern struct {
 
     fn dispose(self: *Self) callconv(.c) void {
         const priv = self.private();
+        if (priv.pane_ipc_registration != 0) {
+            if (self.as(gio.Application).getDbusConnection()) |connection| {
+                _ = connection.unregisterObject(priv.pane_ipc_registration);
+            }
+            priv.pane_ipc_registration = 0;
+        }
         if (priv.config_errors_dialog.get()) |diag| {
             diag.close();
             diag.unref(); // strong ref from get()

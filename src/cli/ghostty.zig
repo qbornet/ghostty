@@ -22,6 +22,9 @@ const show_face = @import("show_face.zig");
 const boo = @import("boo.zig");
 const new_window = @import("new_window.zig");
 const new_tab = @import("new_tab.zig");
+const split = @import("split.zig");
+const focus_pane = @import("focus_pane.zig");
+const list_panes = @import("list_panes.zig");
 const toggle_quick_terminal = @import("toggle_quick_terminal.zig");
 const global = @import("../global.zig");
 
@@ -83,15 +86,28 @@ pub const Action = enum {
     // Use IPC to tell the running Ghostty to open a new tab.
     @"new-tab",
 
+    /// Create a split and print its ID.
+    split,
+    /// Focus a pane by ID.
+    @"focus-pane",
+    /// Print all pane IDs.
+    @"list-panes",
+
     // Use IPC to tell the running Ghostty to toggle the quick terminal.
     @"toggle-quick-terminal",
+
+    /// Stop action discovery at -e for commands that accept literal argv.
+    pub fn commandPassthrough(self: Action) bool {
+        return self == .split;
+    }
 
     pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(Action) {
         // If we see a "-e" and we haven't seen a command yet, then
         // we are done looking for commands. This special case enables
         // `ghostty -e ghostty +command`. If we've seen a command we
         // still want to keep looking because
-        // `ghostty +command -e +command` is invalid.
+        // `ghostty +command -e +command` is invalid, except for actions
+        // that explicitly opt into commandPassthrough (such as +split).
         if (std.mem.eql(u8, arg, "-e")) return .abort_if_no_action;
 
         // Special case, --version always outputs the version no
@@ -170,6 +186,9 @@ pub const Action = enum {
             .boo => try boo.run(alloc),
             .@"new-window" => try new_window.run(alloc),
             .@"new-tab" => try new_tab.run(alloc),
+            .split => try split.run(alloc),
+            .@"focus-pane" => try focus_pane.run(alloc),
+            .@"list-panes" => try list_panes.run(alloc),
             .@"toggle-quick-terminal" => try toggle_quick_terminal.run(alloc),
         };
     }
@@ -213,6 +232,9 @@ pub const Action = enum {
                 .boo => boo.Options,
                 .@"new-window" => new_window.Options,
                 .@"new-tab" => new_tab.Options,
+                .split => split.Options,
+                .@"focus-pane" => focus_pane.Options,
+                .@"list-panes" => list_panes.Options,
                 .@"toggle-quick-terminal" => toggle_quick_terminal.Options,
             };
         }

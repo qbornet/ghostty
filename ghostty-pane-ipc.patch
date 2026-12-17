@@ -1,0 +1,1163 @@
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 2f43102d8..d9b1c3821 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -482,6 +482,21 @@ pub fn init(
+     rt_app: *apprt.runtime.App,
+     rt_surface: *apprt.runtime.Surface,
+ ) !void {
++    return self.initWithId(alloc, config_original, app, rt_app, rt_surface, null);
++}
++
++/// Initialize with an ID reserved by the runtime before the terminal is
++/// realized. The runtime must ensure that the ID is nonzero and unique.
++pub fn initWithId(
++    self: *Surface,
++    alloc: Allocator,
++    config_original: *const configpkg.Config,
++    app: *App,
++    rt_app: *apprt.runtime.App,
++    rt_surface: *apprt.runtime.Surface,
++    reserved_id: ?u64,
++) !void {
++    if (reserved_id) |id| assert(id != 0);
+     // Apply our conditional state. If we fail to apply the conditional state
+     // then we log and attempt to move forward with the old config.
+     var config_: ?configpkg.Config = config_original.changeConditionalState(
+@@ -609,7 +624,7 @@ pub fn init(
+     errdefer io_thread.deinit();
+ 
+     self.* = .{
+-        .id = id: {
++        .id = reserved_id orelse id: {
+             while (true) {
+                 const candidate = candidate: {
+                     const rng_impl: std.Random.IoSource = .{ .io = global.io() };
+diff --git a/src/apprt/gtk/class/Overrides.zig b/src/apprt/gtk/class/Overrides.zig
+index 17f3b2aa2..d0411df2a 100644
+--- a/src/apprt/gtk/class/Overrides.zig
++++ b/src/apprt/gtk/class/Overrides.zig
+@@ -11,6 +11,10 @@ const log = std.log.scoped(.gtk_ghostty_overrides);
+ const Overrides = @This();
+ const ParseError = Allocator.Error || error{ValueRequired};
+ 
++/// Reserved IPC ID, assigned before the child process starts.
++pane_id: ?u64 = null,
++/// Initial focus before GTK sends its first focus notification.
++initial_focus: bool = true,
+ command: ?configpkg.Command,
+ shell_integration: ?configpkg.Config.ShellIntegration,
+ working_directory: ?[:0]const u8,
+diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
+index 0a953de84..dd52fc2e7 100644
+--- a/src/apprt/gtk/class/application.zig
++++ b/src/apprt/gtk/class/application.zig
+@@ -168,6 +168,7 @@ pub const Application = extern struct {
+     };
+ 
+     const Private = struct {
++        pane_ipc_registration: c_uint = 0,
+         /// The apprt App. This is annoying that we need this it'd be
+         /// nicer to just make THIS the apprt app but the current libghostty
+         /// API doesn't allow that.
+@@ -1350,6 +1351,8 @@ pub const Application = extern struct {
+             self.as(gio.Application).getDbusConnection(),
+         );
+ 
++        self.private().pane_ipc_registration = @import("../ipc/panes.zig").register(self);
++
+         // Setup our event loop
+         self.startupXev();
+ 
+@@ -1560,6 +1563,12 @@ pub const Application = extern struct {
+ 
+     fn dispose(self: *Self) callconv(.c) void {
+         const priv = self.private();
++        if (priv.pane_ipc_registration != 0) {
++            if (self.as(gio.Application).getDbusConnection()) |connection| {
++                _ = connection.unregisterObject(priv.pane_ipc_registration);
++            }
++            priv.pane_ipc_registration = 0;
++        }
+         if (priv.config_errors_dialog.get()) |diag| {
+             diag.close();
+             diag.unref(); // strong ref from get()
+diff --git a/src/apprt/gtk/class/split_tree.zig b/src/apprt/gtk/class/split_tree.zig
+index ddfcbc90a..54543fc0c 100644
+--- a/src/apprt/gtk/class/split_tree.zig
++++ b/src/apprt/gtk/class/split_tree.zig
+@@ -215,10 +215,25 @@ pub const SplitTree = extern struct {
+         parent_: ?*Surface,
+         overrides: Overrides,
+     ) Allocator.Error!void {
++        _ = try self.newSplitWithOptions(direction, parent_, overrides, true, null);
++    }
++
++    /// IPC may split an explicit leaf without moving the active focus.
++    /// Returns a borrowed surface owned by the tree.
++    pub fn newSplitWithOptions(
++        self: *Self,
++        direction: Surface.Tree.Split.Direction,
++        parent_: ?*Surface,
++        overrides: Overrides,
++        focus: bool,
++        target: ?Surface.Tree.Node.Handle,
++    ) Allocator.Error!*Surface {
+         const alloc = Application.default().allocator();
+ 
+         // Create our new surface.
+         const surface: *Surface = .new(.{
++            .pane_id = overrides.pane_id,
++            .initial_focus = focus,
+             .command = overrides.command,
+             .shell_integration = overrides.shell_integration,
+             .working_directory = overrides.working_directory,
+@@ -241,22 +256,21 @@ pub const SplitTree = extern struct {
+         var single_tree = try Surface.Tree.init(alloc, surface);
+         defer single_tree.deinit();
+ 
+-        // We want to move our focus to the new surface no matter what.
++        // Preserve the last focused surface unless focus was requested.
+         // But we need to be careful to restore state if we fail.
+         const old_last_focused = self.private().last_focused.get();
+         defer if (old_last_focused) |v| v.unref(); // unref strong ref from get
+-        self.private().last_focused.set(surface);
++        if (focus) self.private().last_focused.set(surface);
+         errdefer self.private().last_focused.set(old_last_focused);
+ 
+         // If we have no tree yet, then this becomes our tree and we're done.
+         const old_tree = self.getTree() orelse {
+             self.setTree(&single_tree);
+-            return;
++            return surface;
+         };
+ 
+-        // The handle we create the split relative to. Today this is the active
+-        // surface but this might be the handle of the given parent if we want.
+-        const handle = self.getActiveSurfaceHandle() orelse .root;
++        // IPC can target a leaf explicitly; bindings use the active surface.
++        const handle = target orelse self.getActiveSurfaceHandle() orelse .root;
+ 
+         // Create our split!
+         var new_tree = try old_tree.split(
+@@ -274,6 +288,7 @@ pub const SplitTree = extern struct {
+ 
+         // Replace our tree
+         self.setTree(&new_tree);
++        return surface;
+     }
+ 
+     pub fn resize(
+@@ -350,6 +365,19 @@ pub const SplitTree = extern struct {
+         return null;
+     }
+ 
++    /// Focus a known leaf, including one awaiting the next GTK layout pass.
++    pub fn focusSurface(self: *Self, surface: *Surface) void {
++        const tree = self.getTree() orelse return;
++        _ = tree.locate(surface) orelse return;
++        self.private().last_focused.set(surface);
++        if (tree.zoomed != null) {
++            tree.zoom(null);
++            self.as(gobject.Object).notifyByPspec(properties.tree.impl.param_spec);
++            self.as(gobject.Object).notifyByPspec(properties.@"is-zoomed".impl.param_spec);
++        }
++        surface.grabFocus();
++    }
++
+     /// Move focus from the currently focused surface to the given
+     /// direction. Returns true if focus switched to a new surface.
+     pub fn goto(self: *Self, to: Surface.Tree.Goto) bool {
+diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
+index c5336dbcd..ac04a14e7 100644
+--- a/src/apprt/gtk/class/surface.zig
++++ b/src/apprt/gtk/class/surface.zig
+@@ -588,6 +588,7 @@ pub const Surface = extern struct {
+     };
+ 
+     const Private = struct {
++        pane_id: u64 = 0,
+         /// The configuration that this surface is using.
+         config: ?*Config = null,
+ 
+@@ -786,6 +787,8 @@ pub const Surface = extern struct {
+         });
+         const alloc = Application.default().allocator();
+         const priv: *Private = self.private();
++        priv.pane_id = overrides.pane_id orelse @import("../ipc/panes.zig").newId();
++        priv.focused = overrides.initial_focus;
+         priv.overrides = .{
+             .command = if (overrides.command) |c| c.clone(alloc) catch null else null,
+             .shell_integration = overrides.shell_integration,
+@@ -794,6 +797,10 @@ pub const Surface = extern struct {
+         return self;
+     }
+ 
++    pub fn paneId(self: *Self) u64 {
++        return self.private().pane_id;
++    }
++
+     pub fn core(self: *Self) ?*CoreSurface {
+         const priv = self.private();
+         return priv.core_surface;
+@@ -3664,7 +3671,7 @@ pub const Surface = extern struct {
+ 
+         // Properties that can impact surface init
+         if (priv.font_size_request) |size| config.@"font-size" = size.points;
+-        if (priv.pwd) |pwd| {
++        if (if (priv.overrides.working_directory == null) priv.pwd else null) |pwd| {
+             const config_alloc = config.arenaAlloc();
+             var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, pwd) };
+             try wd_val.finalize(config_alloc);
+@@ -3681,12 +3688,13 @@ pub const Surface = extern struct {
+         });
+ 
+         // Initialize the surface
+-        surface.init(
++        surface.initWithId(
+             alloc,
+             &config,
+             app.core(),
+             app.rt(),
+             &priv.rt_surface,
++            priv.pane_id,
+         ) catch |err| {
+             log.warn("failed to initialize surface err={}", .{err});
+             return error.SurfaceError;
+diff --git a/src/cli/action.zig b/src/cli/action.zig
+index af6336744..aadf1af8a 100644
+--- a/src/cli/action.zig
++++ b/src/cli/action.zig
+@@ -40,7 +40,12 @@ pub fn detectIter(
+             switch (special) {
+                 .action => |a| return a,
+                 .fallback => |a| fallback = a,
+-                .abort_if_no_action => if (pending == null) return null,
++                .abort_if_no_action => {
++                    const action = pending orelse return null;
++                    if (@hasDecl(E, "commandPassthrough")) {
++                        if (action.commandPassthrough()) return action;
++                    }
++                },
+             }
+         }
+ 
+@@ -275,3 +280,19 @@ test "detect special case abort_if_no_action" {
+         try testing.expect(result == null);
+     }
+ }
++
++test "pane IPC action detection preserves child arguments after -e" {
++    const E = enum {
++        split,
++        other,
++        pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(@This()) {
++            return if (std.mem.eql(u8, arg, "-e")) .abort_if_no_action else null;
++        }
++        pub fn commandPassthrough(self: @This()) bool {
++            return self == .split;
++        }
++    };
++    var iter = try std.process.Args.IteratorGeneral(.{}).init(std.testing.allocator, "+split -e nvim +other +unknown --help");
++    defer iter.deinit();
++    try std.testing.expectEqual(E.split, (try detectIter(E, &iter)).?);
++}
+diff --git a/src/cli/ghostty.zig b/src/cli/ghostty.zig
+index 2352797de..31a29abf8 100644
+--- a/src/cli/ghostty.zig
++++ b/src/cli/ghostty.zig
+@@ -22,6 +22,9 @@ const show_face = @import("show_face.zig");
+ const boo = @import("boo.zig");
+ const new_window = @import("new_window.zig");
+ const new_tab = @import("new_tab.zig");
++const split = @import("split.zig");
++const focus_pane = @import("focus_pane.zig");
++const list_panes = @import("list_panes.zig");
+ const toggle_quick_terminal = @import("toggle_quick_terminal.zig");
+ const global = @import("../global.zig");
+ 
+@@ -83,15 +86,28 @@ pub const Action = enum {
+     // Use IPC to tell the running Ghostty to open a new tab.
+     @"new-tab",
+ 
++    /// Create a split and print its ID.
++    split,
++    /// Focus a pane by ID.
++    @"focus-pane",
++    /// Print all pane IDs.
++    @"list-panes",
++
+     // Use IPC to tell the running Ghostty to toggle the quick terminal.
+     @"toggle-quick-terminal",
+ 
++    /// Stop action discovery at -e for commands that accept literal argv.
++    pub fn commandPassthrough(self: Action) bool {
++        return self == .split;
++    }
++
+     pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(Action) {
+         // If we see a "-e" and we haven't seen a command yet, then
+         // we are done looking for commands. This special case enables
+         // `ghostty -e ghostty +command`. If we've seen a command we
+         // still want to keep looking because
+-        // `ghostty +command -e +command` is invalid.
++        // `ghostty +command -e +command` is invalid, except for actions
++        // that explicitly opt into commandPassthrough (such as +split).
+         if (std.mem.eql(u8, arg, "-e")) return .abort_if_no_action;
+ 
+         // Special case, --version always outputs the version no
+@@ -170,6 +186,9 @@ pub const Action = enum {
+             .boo => try boo.run(alloc),
+             .@"new-window" => try new_window.run(alloc),
+             .@"new-tab" => try new_tab.run(alloc),
++            .split => try split.run(alloc),
++            .@"focus-pane" => try focus_pane.run(alloc),
++            .@"list-panes" => try list_panes.run(alloc),
+             .@"toggle-quick-terminal" => try toggle_quick_terminal.run(alloc),
+         };
+     }
+@@ -213,6 +232,9 @@ pub const Action = enum {
+                 .boo => boo.Options,
+                 .@"new-window" => new_window.Options,
+                 .@"new-tab" => new_tab.Options,
++                .split => split.Options,
++                .@"focus-pane" => focus_pane.Options,
++                .@"list-panes" => list_panes.Options,
+                 .@"toggle-quick-terminal" => toggle_quick_terminal.Options,
+             };
+         }
+diff --git a/PANE-IPC.md b/PANE-IPC.md
+new file mode 100644
+index 000000000..47c0cb6e0
+--- /dev/null
++++ b/PANE-IPC.md
+@@ -0,0 +1,105 @@
++# Pane IPC (GTK)
++
++These commands control a **running instance built with this patch**, over the
++user's D-Bus session. They are supported by the GTK runtime (Linux/FreeBSD).
++They do not start a new Ghostty instance when no matching instance is running.
++The server must use `gtk-single-instance=true` to own its D-Bus application name.
++For example, launch `ghostty --gtk-single-instance=true`. The ordinary GUI
++launch typically enables this automatically. Launching the application itself
++with `ghostty -e ...` disables single-instance mode in upstream Ghostty; use
++`--command=...` for that initial launch instead. This restriction does not apply
++to `ghostty +split -e ...`.
++
++```sh
++# Create a pane without moving focus; stdout contains its decimal ID.
++pane_id=$(ghostty +split --direction=right --working-directory="$PWD" -e nvim)
++
++# Focus that pane, selecting its tab and presenting its window.
++ghostty +focus-pane --id="$pane_id"
++
++# Choose the NEW pane's ID and focus it immediately.
++ghostty +split --direction=down --id=123 --focus=true \
++  --working-directory="$PWD" -e nvim
++
++# List all current pane IDs across all windows and tabs, one per line.
++ghostty +list-panes
++
++# Split a specific pane, even when it is not the active pane.
++ghostty +split --surface-id=123 --direction=left -e sh
++```
++
++`--direction` accepts `right` (default), `left`, `up`, and `down`.
++`--focus` accepts `true` or `false` and defaults to `false`.
++`--id` assigns the newly created pane's ID. IDs are nonzero unsigned 64-bit
++integers; decimal and `0x` hexadecimal input are accepted. Duplicate live IDs
++are rejected, including when concurrent clients request the same ID.
++Without `--id`, Ghostty generates a unique ID.
++
++`--surface-id` selects the parent pane. If omitted, the CLI uses
++`GHOSTTY_SURFACE_ID` from its environment, or the last focused surface if the
++variable is absent. `--surface-id=0` explicitly selects the last focused
++surface. An explicit unknown parent ID is an error, never a fallback to an
++unrelated pane.
++
++The working directory defaults to the CLI process's current directory.
++Explicit relative paths and `~/` are resolved by the CLI before transmission.
++Arguments after `-e` are passed literally as argv, including spaces, `+` and
++`--` arguments. `--command`, `--title`, and `--shell-integration` are also
++supported as surface configuration overrides.
++
++All three commands accept `--class=<application ID>`, as existing `+new-tab`
++and `+new-window` commands do. Use this when the running instance has a custom
++class. The default destination differs between Debug and release builds;
++use matching binaries or an explicit class.
++
++IDs are assigned when panes are added to the layout, before terminal
++initialization. The same ID is available inside the child process through
++`GHOSTTY_SURFACE_ID` (hexadecimal). Listing includes pending/hidden panes;
++closing a pane removes it. IDs last for that pane's lifetime, not across
++application restarts. A successful split reply means the pane was added to
++the layout; GTK terminal initialization and command startup happen
++asynchronously. It does not report whether the child command later succeeds.
++
++Successful `+split` and `+list-panes` write only decimal IDs to stdout;
++`+focus-pane` writes nothing. Errors go to stderr with nonzero exit status.
++
++## Build and verification
++
++Build with `zig build` in the repository's dependency environment, or on Nix:
++
++```sh
++nix develop -c zig build -Doptimize=Debug
++```
++
++Restart Ghostty using the resulting `zig-out/bin/ghostty` before using the new
++commands. Do not mix the patched CLI with an unpatched running instance.
++
++```sh
++zig test src/cli/pane_options.zig
++zig test src/cli/action.zig
++zig build test -Dtest-filter='pane IPC'
++
++# Isolated D-Bus session and X server; requires xvfb-run and software OpenGL.
++dbus-run-session --config-file=test/pane-ipc-bus.conf -- xvfb-run -a python3 test/pane-ipc.py ./zig-out/bin/ghostty
++```
++
++The integration test creates its own application class and temporary files. It
++checks creation, all directions, command argv, working directory, child ID,
++focus preservation, explicit focus, cross-tab focus, listing, duplicate IDs,
++concurrent requests, unknown IDs, and removal on close.
++
++## D-Bus protocol
++
++The interface `com.mitchellh.ghostty.Panes1` is exported at the normal
++GApplication object path. Methods execute on the GTK main thread:
++
++- `Split(t target, t id, s direction, b focus, as arguments) -> (t id)`
++- `Focus(t id) -> ()`
++- `List() -> (at ids)`
++
++Zero `target` selects the focused surface; zero `id` requests generation.
++Server errors use `com.mitchellh.ghostty.Panes1.Error`. Requests are serialized
++by the GTK main loop, so ID validation and insertion are atomic relative to
++other IPC requests. The client uses a ten-second timeout. If a timeout occurs,
++the caller should inspect `+list-panes` before retrying with a chosen ID,
++since the server may already have applied the request.
+diff --git a/src/apprt/gtk/ipc/panes.zig b/src/apprt/gtk/ipc/panes.zig
+new file mode 100644
+index 000000000..7e030fb67
+--- /dev/null
++++ b/src/apprt/gtk/ipc/panes.zig
+@@ -0,0 +1,251 @@
++//! Request/reply pane IPC. All server operations run on the GTK main thread.
++const std = @import("std");
++const gio = @import("gio");
++const glib = @import("glib");
++const gtk = @import("gtk");
++const gobject = @import("gobject");
++const global = @import("../../../global.zig");
++const Application = @import("../class/application.zig").Application;
++const Window = @import("../class/window.zig").Window;
++const Tab = @import("../class/tab.zig").Tab;
++const Surface = @import("../class/surface.zig").Surface;
++const Overrides = @import("../class/Overrides.zig");
++const DBus = @import("DBus.zig");
++const Options = @import("../../../cli/pane_options.zig");
++
++pub const interface = "com.mitchellh.ghostty.Panes1";
++const xml =
++    \\<node><interface name="com.mitchellh.ghostty.Panes1">
++    \\<method name="Split">
++    \\<arg name="target" type="t" direction="in"/>
++    \\<arg name="id" type="t" direction="in"/>
++    \\<arg name="direction" type="s" direction="in"/>
++    \\<arg name="focus" type="b" direction="in"/>
++    \\<arg name="arguments" type="as" direction="in"/>
++    \\<arg name="id" type="t" direction="out"/>
++    \\</method>
++    \\<method name="Focus"><arg name="id" type="t" direction="in"/></method>
++    \\<method name="List"><arg name="ids" type="at" direction="out"/></method>
++    \\</interface></node>
++;
++
++const vtable: gio.DBusInterfaceVTable = .{
++    .f_method_call = methodCall,
++    .f_get_property = null,
++    .f_set_property = null,
++    .f_padding = undefined,
++};
++
++pub fn register(app: *Application) c_uint {
++    const connection = app.as(gio.Application).getDbusConnection() orelse return 0;
++    const path = app.as(gio.Application).getDbusObjectPath() orelse return 0;
++    var err: ?*glib.Error = null;
++    defer if (err) |e| e.free();
++    const info = gio.DBusNodeInfo.newForXml(xml, &err) orelse return 0;
++    defer info.unref();
++    const id = connection.registerObject(path, info.lookupInterface(interface).?, &vtable, app, registrationReleased, &err);
++    if (err) |e| std.log.warn("pane IPC registration failed: {s}", .{e.f_message orelse "unknown"});
++    return id;
++}
++
++// The application owns the registration and unregisters it during dispose.
++fn registrationReleased(_: ?*anyopaque) callconv(.c) void {}
++
++/// Traverse trees, including panes whose terminal has not been realized yet.
++const Iterator = struct {
++    windows: ?*glib.List,
++    tab_index: c_int = 0,
++    leaves: ?Surface.Tree.Iterator = null,
++    window: ?*Window = null,
++    tab: ?*Tab = null,
++
++    const Entry = struct {
++        surface: *Surface,
++        handle: Surface.Tree.Node.Handle,
++        window: *Window,
++        tab: *Tab,
++
++        fn focus(self: Entry) void {
++            const tabs = self.window.getTabView();
++            tabs.setSelectedPage(tabs.getPage(self.tab.as(gtk.Widget)));
++            self.tab.getSplitTree().focusSurface(self.surface);
++            self.window.as(gtk.Window).present();
++        }
++    };
++
++    fn init() Iterator {
++        return .{ .windows = Application.default().as(gtk.Application).getWindows() };
++    }
++
++    fn next(self: *Iterator) ?Entry {
++        while (true) {
++            if (self.leaves) |*leaves| {
++                if (leaves.next()) |entry| return .{
++                    .surface = entry.view,
++                    .handle = entry.handle,
++                    .window = self.window.?,
++                    .tab = self.tab.?,
++                };
++                self.leaves = null;
++            }
++            const link = self.windows orelse return null;
++            const object: *gobject.Object = @ptrCast(@alignCast(link.f_data orelse return null));
++            if (gobject.ext.cast(Window, object)) |window| {
++                const tabs = window.getTabView();
++                if (self.tab_index < tabs.getNPages()) {
++                    const page = tabs.getNthPage(self.tab_index);
++                    self.tab_index += 1;
++                    const tab = gobject.ext.cast(Tab, page.getChild()) orelse continue;
++                    const tree = tab.getSurfaceTree() orelse continue;
++                    self.window = window;
++                    self.tab = tab;
++                    self.leaves = tree.iterator();
++                    continue;
++                }
++            }
++            self.windows = link.f_next;
++            self.tab_index = 0;
++        }
++    }
++};
++
++fn find(id: u64) ?Iterator.Entry {
++    var it = Iterator.init();
++    while (it.next()) |entry| if (entry.surface.paneId() == id) return entry;
++    return null;
++}
++
++pub fn newId() u64 {
++    const source: std.Random.IoSource = .{ .io = global.io() };
++    const random = source.interface();
++    while (true) {
++        const id = random.int(u64);
++        if (id != 0 and find(id) == null) return id;
++    }
++}
++
++fn methodCall(
++    _: *gio.DBusConnection,
++    _: ?[*:0]const u8,
++    _: [*:0]const u8,
++    _: ?[*:0]const u8,
++    method: [*:0]const u8,
++    parameters: *glib.Variant,
++    invocation: *gio.DBusMethodInvocation,
++    data: ?*anyopaque,
++) callconv(.c) void {
++    const app: *Application = @ptrCast(@alignCast(data.?));
++    const result = dispatch(app, std.mem.span(method), parameters) catch |err| {
++        invocation.returnDbusError(interface ++ ".Error", @errorName(err));
++        return;
++    };
++    invocation.returnValue(result);
++}
++
++fn dispatch(app: *Application, method: []const u8, parameters: *glib.Variant) !*glib.Variant {
++    if (std.mem.eql(u8, method, "List")) {
++        const ty = glib.VariantType.new("at");
++        defer ty.free();
++        const ids = glib.VariantBuilder.new(ty);
++        defer ids.unref();
++        var it = Iterator.init();
++        while (it.next()) |entry| ids.addValue(glib.Variant.newUint64(entry.surface.paneId()));
++        return glib.Variant.new("(@at)", ids.end());
++    }
++    if (std.mem.eql(u8, method, "Focus")) {
++        var id: u64 = 0;
++        parameters.get("(t)", &id);
++        const entry = find(id) orelse return error.PaneNotFound;
++        entry.focus();
++        return glib.Variant.new("()");
++    }
++    if (!std.mem.eql(u8, method, "Split")) return error.UnknownMethod;
++
++    var target: u64 = 0;
++    var id: u64 = 0;
++    var direction_ptr: [*:0]const u8 = undefined;
++    var focus: c_int = 0;
++    var arguments: *glib.VariantIter = undefined;
++    parameters.get("(tt&sbas)", &target, &id, &direction_ptr, &focus, &arguments);
++    defer arguments.free();
++    const direction = std.meta.stringToEnum(Surface.Tree.Split.Direction, std.mem.span(direction_ptr)) orelse
++        return error.InvalidDirection;
++    if (id != 0 and find(id) != null) return error.PaneIdAlreadyExists;
++    if (target == 0) {
++        const focused = app.core().focusedSurface() orelse return error.NoFocusedPane;
++        target = focused.id;
++    }
++    const parent = find(target) orelse return error.PaneNotFound;
++    var arena: std.heap.ArenaAllocator = .init(app.allocator());
++    defer arena.deinit();
++    var overrides = try Overrides.parse(arena.allocator(), arguments);
++    overrides.pane_id = if (id == 0) newId() else id;
++    const created = try parent.tab.getSplitTree().newSplitWithOptions(
++        direction,
++        parent.surface,
++        overrides,
++        focus != 0,
++        parent.handle,
++    );
++    if (focus != 0) {
++        var entry = parent;
++        entry.surface = created;
++        entry.focus();
++    }
++    return glib.Variant.new("(t)", created.paneId());
++}
++
++/// CLI side: synchronous replies report server errors and return created IDs.
++pub fn run(alloc: std.mem.Allocator, mode: Options.Mode, opts: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
++    var dbus = try DBus.init(alloc, if (opts.class) |c| .{ .class = c } else .detect, "");
++    defer dbus.deinit(alloc);
++    const method: [:0]const u8 = switch (mode) {
++        .split => "Split",
++        .focus => "Focus",
++        .list => "List",
++    };
++    const parameters = switch (mode) {
++        .split => split: {
++            const ty = glib.VariantType.new("as");
++            defer ty.free();
++            const arguments = glib.VariantBuilder.new(ty);
++            defer arguments.unref();
++            for (opts._arguments.items) |arg| arguments.addValue(glib.Variant.newString(arg));
++            break :split glib.Variant.new("(ttsb@as)", opts.@"surface-id" orelse 0, opts.id orelse 0, @as([*:0]const u8, @tagName(opts.direction)), @as(c_int, @intFromBool(opts.focus)), arguments.end());
++        },
++        .focus => glib.Variant.new("(t)", opts.id.?),
++        .list => glib.Variant.new("()"),
++    };
++    var err: ?*glib.Error = null;
++    defer if (err) |e| e.free();
++    const reply_type = glib.VariantType.new(switch (mode) {
++        .split => "(t)",
++        .focus => "()",
++        .list => "(at)",
++    });
++    defer reply_type.free();
++    const reply = dbus.dbus.callSync(dbus.bus_name, dbus.object_path, interface, method, parameters, reply_type, .{ .no_auto_start = true }, 10000, null, &err) orelse {
++        try stderr.print("Pane IPC failed: {s}\n", .{if (err) |e| e.f_message orelse "unknown error" else "no reply"});
++        return 1;
++    };
++    defer reply.unref();
++    switch (mode) {
++        .split => {
++            var id: u64 = 0;
++            reply.get("(t)", &id);
++            try stdout.print("{d}\n", .{id});
++        },
++        .focus => {},
++        .list => {
++            const ids = reply.getChildValue(0);
++            defer ids.unref();
++            var it: glib.VariantIter = undefined;
++            _ = it.init(ids);
++            while (it.nextValue()) |id| {
++                defer id.unref();
++                try stdout.print("{d}\n", .{id.getUint64()});
++            }
++        },
++    }
++    return 0;
++}
+diff --git a/src/cli/focus_pane.zig b/src/cli/focus_pane.zig
+new file mode 100644
+index 000000000..8df28615d
+--- /dev/null
++++ b/src/cli/focus_pane.zig
+@@ -0,0 +1,15 @@
++const std = @import("std");
++pub const Options = struct {
++    id: ?u64 = null,
++    class: ?[:0]const u8 = null,
++};
++
++/// Focus a pane by ID, selecting its tab and presenting its window.
++///
++/// Usage: ghostty +focus-pane --id=<nonzero u64> [--class=<application id>]
++///
++/// Accepts decimal or 0x-prefixed IDs. Unknown IDs return a nonzero exit
++/// status. Requires a running patched GTK instance on the same D-Bus session.
++pub fn run(alloc: std.mem.Allocator) !u8 {
++    return @import("pane.zig").run(alloc, .focus);
++}
+diff --git a/src/cli/list_panes.zig b/src/cli/list_panes.zig
+new file mode 100644
+index 000000000..922e09e33
+--- /dev/null
++++ b/src/cli/list_panes.zig
+@@ -0,0 +1,15 @@
++const std = @import("std");
++pub const Options = struct {
++    class: ?[:0]const u8 = null,
++};
++
++/// List all pane IDs in a running GTK Ghostty instance, one decimal ID per line.
++///
++/// Usage: ghostty +list-panes [--class=<application id>]
++///
++/// Includes panes in every window and tab, including panes awaiting terminal
++/// initialization. Closed panes are omitted. Order is unspecified. Requires
++/// a running patched GTK instance on the same D-Bus session.
++pub fn run(alloc: std.mem.Allocator) !u8 {
++    return @import("pane.zig").run(alloc, .list);
++}
+diff --git a/src/cli/pane.zig b/src/cli/pane.zig
+new file mode 100644
+index 000000000..476c648d9
+--- /dev/null
++++ b/src/cli/pane.zig
+@@ -0,0 +1,56 @@
++const std = @import("std");
++const global = @import("../global.zig");
++const build_config = @import("../build_config.zig");
++const homedir = @import("../os/homedir.zig");
++const Options = @import("pane_options.zig");
++
++pub fn run(alloc_gpa: std.mem.Allocator, mode: Options.Mode) !u8 {
++    var arena: std.heap.ArenaAllocator = .init(alloc_gpa);
++    defer arena.deinit();
++    const alloc = arena.allocator();
++    // Use the raw iterator: +arguments after -e belong to the child command.
++    var iter = try global.args().iterateAllocator(alloc);
++    defer iter.deinit();
++    _ = iter.next(); // executable
++    var out_buffer: [1024]u8 = undefined;
++    var err_buffer: [1024]u8 = undefined;
++    var out = std.Io.File.stdout().writer(global.io(), &out_buffer);
++    var err = std.Io.File.stderr().writer(global.io(), &err_buffer);
++    defer err.interface.flush() catch {};
++    var opts = Options.parse(alloc, mode, &iter) catch |e| switch (e) {
++        error.ActionHelpRequested => return e,
++        else => {
++            try err.interface.print("Invalid pane arguments: {s}\n", .{@errorName(e)});
++            return 1;
++        },
++    };
++    if (build_config.app_runtime != .gtk) {
++        try err.interface.writeAll("Pane IPC is only supported by the GTK runtime.\n");
++        return 1;
++    }
++    if (mode == .split) {
++        var env = try global.environMap();
++        defer env.deinit();
++        if (opts.@"surface-id" == null) {
++            if (env.get("GHOSTTY_SURFACE_ID")) |value| {
++                opts.@"surface-id" = std.fmt.parseUnsigned(u64, value, 0) catch null;
++            }
++        }
++        const path = opts._working_directory orelse ".";
++        var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++        const expanded = try homedir.expandHome(global.io(), &env, path, &home_buf);
++        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
++        const cwd: std.Io.Dir = .cwd();
++        const resolved = path_buf[0 .. cwd.realPathFile(global.io(), expanded, &path_buf) catch |e| {
++            try err.interface.print("Invalid working directory: {s}\n", .{@errorName(e)});
++            return 1;
++        }];
++        try opts._arguments.insert(alloc, 0, try alloc.printSentinel("--working-directory={s}", .{resolved}, 0));
++    }
++    const code = @import("../apprt/gtk/ipc/panes.zig").run(alloc, mode, opts, &out.interface, &err.interface) catch |e| {
++        try err.interface.print("Pane IPC failed: {s}\n", .{@errorName(e)});
++        return 1;
++    };
++    try out.interface.flush();
++    return code;
++}
+diff --git a/src/cli/pane_options.zig b/src/cli/pane_options.zig
+new file mode 100644
+index 000000000..eb762ca64
+--- /dev/null
++++ b/src/cli/pane_options.zig
+@@ -0,0 +1,124 @@
++//! Shared, platform-independent parsing for the pane IPC commands.
++const std = @import("std");
++const Options = @This();
++
++pub const Mode = enum { split, focus, list };
++pub const Direction = enum { right, left, up, down };
++class: ?[:0]const u8 = null,
++id: ?u64 = null,
++@"surface-id": ?u64 = null,
++direction: Direction = .right,
++focus: bool = false,
++_arguments: std.ArrayList([:0]const u8) = .empty,
++_working_directory: ?[:0]const u8 = null,
++
++/// The allocator is an arena owned by the caller. Arguments following -e are
++/// passed through byte-for-byte, including options and +commands.
++pub fn parse(alloc: std.mem.Allocator, mode: Mode, iter: anytype) !Options {
++    var result: Options = .{};
++    while (iter.next()) |arg| {
++        // Action discovery has already rejected extra actions. Remove only
++        // this command's action marker; -e below switches to raw passthrough.
++        const action = switch (mode) {
++            .split => "+split",
++            .focus => "+focus-pane",
++            .list => "+list-panes",
++        };
++        if (std.mem.eql(u8, arg, action)) continue;
++        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return error.ActionHelpRequested;
++        if (std.mem.eql(u8, arg, "-e")) {
++            if (mode != .split) return error.InvalidOption;
++            const command = iter.next() orelse return error.MissingCommand;
++            if (command.len == 0) return error.MissingCommand;
++            try result._arguments.append(alloc, "-e");
++            try result._arguments.append(alloc, try alloc.dupeSentinel(u8, command, 0));
++            while (iter.next()) |value| try result._arguments.append(alloc, try alloc.dupeSentinel(u8, value, 0));
++            break;
++        }
++        if (std.mem.cutPrefix(u8, arg, "--class=")) |value| {
++            if (value.len == 0) return error.InvalidClass;
++            result.class = try alloc.dupeSentinel(u8, value, 0);
++        } else if (std.mem.cutPrefix(u8, arg, "--id=")) |value| {
++            if (mode == .list) return error.InvalidOption;
++            result.id = try parseId(value);
++        } else if (mode == .split) {
++            if (std.mem.cutPrefix(u8, arg, "--surface-id=")) |value| {
++                result.@"surface-id" = try std.fmt.parseUnsigned(u64, value, 0);
++            } else if (std.mem.cutPrefix(u8, arg, "--direction=")) |value| {
++                result.direction = std.meta.stringToEnum(Direction, value) orelse return error.InvalidDirection;
++            } else if (std.mem.cutPrefix(u8, arg, "--focus=")) |value| {
++                result.focus = if (std.mem.eql(u8, value, "true")) true else if (std.mem.eql(u8, value, "false")) false else return error.InvalidFocus;
++            } else if (std.mem.cutPrefix(u8, arg, "--working-directory=")) |value| {
++                if (value.len == 0) return error.InvalidWorkingDirectory;
++                result._working_directory = try alloc.dupeSentinel(u8, value, 0);
++            } else if (std.mem.startsWith(u8, arg, "--command=") or std.mem.startsWith(u8, arg, "--title=") or std.mem.startsWith(u8, arg, "--shell-integration=")) {
++                try result._arguments.append(alloc, try alloc.dupeSentinel(u8, arg, 0));
++            } else return error.InvalidOption;
++        } else return error.InvalidOption;
++    }
++    if (mode == .focus and result.id == null) return error.MissingId;
++    return result;
++}
++
++fn parseId(value: []const u8) !u64 {
++    const id = try std.fmt.parseUnsigned(u64, value, 0);
++    if (id == 0) return error.InvalidId;
++    return id;
++}
++
++fn parseTest(alloc: std.mem.Allocator, mode: Mode, argv: []const []const u8) !Options {
++    var iter: struct {
++        argv: []const []const u8,
++        i: usize = 0,
++        fn next(self: *@This()) ?[]const u8 {
++            if (self.i == self.argv.len) return null;
++            defer self.i += 1;
++            return self.argv[self.i];
++        }
++    } = .{ .argv = argv };
++    return parse(alloc, mode, &iter);
++}
++
++test "pane IPC defaults and command argument boundaries" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const opts = try parseTest(arena.allocator(), .split, &.{ "--id=123", "--direction=left", "--working-directory=/a path", "-e", "nvim", "+split", "--id=456", "--help", "a b" });
++    try std.testing.expectEqual(@as(?u64, 123), opts.id);
++    try std.testing.expectEqual(Direction.left, opts.direction);
++    try std.testing.expect(!opts.focus);
++    try std.testing.expectEqualStrings("/a path", opts._working_directory.?);
++    try std.testing.expectEqual(@as(usize, 6), opts._arguments.items.len);
++    try std.testing.expectEqualStrings("+split", opts._arguments.items[2]);
++    try std.testing.expectEqualStrings("--id=456", opts._arguments.items[3]);
++    try std.testing.expectEqualStrings("--help", opts._arguments.items[4]);
++    try std.testing.expectEqualStrings("a b", opts._arguments.items[5]);
++    const defaults = try parseTest(arena.allocator(), .split, &.{});
++    try std.testing.expectEqual(Direction.right, defaults.direction);
++    try std.testing.expectEqual(@as(?u64, null), defaults.id);
++}
++
++test "pane IPC target and explicit focus" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const opts = try parseTest(arena.allocator(), .split, &.{ "--surface-id=0x10", "--focus=true" });
++    try std.testing.expectEqual(@as(?u64, 16), opts.@"surface-id");
++    try std.testing.expect(opts.focus);
++    const focus = try parseTest(arena.allocator(), .focus, &.{"--id=18446744073709551615"});
++    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), focus.id);
++}
++
++test "pane IPC rejects malformed and inapplicable options" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const alloc = arena.allocator();
++    try std.testing.expectError(error.InvalidId, parseTest(alloc, .split, &.{"--id=0"}));
++    try std.testing.expectError(error.Overflow, parseTest(alloc, .split, &.{"--id=18446744073709551616"}));
++    try std.testing.expectError(error.InvalidDirection, parseTest(alloc, .split, &.{"--direction=diagonal"}));
++    try std.testing.expectError(error.InvalidFocus, parseTest(alloc, .split, &.{"--focus=yes"}));
++    try std.testing.expectError(error.MissingCommand, parseTest(alloc, .split, &.{"-e"}));
++    try std.testing.expectError(error.MissingId, parseTest(alloc, .focus, &.{}));
++    try std.testing.expectError(error.InvalidOption, parseTest(alloc, .focus, &.{ "--id=1", "--focus=true" }));
++    try std.testing.expectError(error.InvalidOption, parseTest(alloc, .list, &.{"--id=1"}));
++    try std.testing.expectError(error.InvalidOption, parseTest(alloc, .split, &.{"--typo=value"}));
++    try std.testing.expectError(error.ActionHelpRequested, parseTest(alloc, .split, &.{"--help"}));
++}
+diff --git a/src/cli/split.zig b/src/cli/split.zig
+new file mode 100644
+index 000000000..1cf71be2b
+--- /dev/null
++++ b/src/cli/split.zig
+@@ -0,0 +1,24 @@
++const std = @import("std");
++pub const Options = @import("pane_options.zig");
++
++/// Create a split in a running GTK Ghostty instance and print its ID.
++///
++/// Usage: ghostty +split [--direction=right|left|up|down] [--id=<nonzero u64>]
++///   [--focus=true|false] [--surface-id=<parent id>] [--class=<application id>]
++///   [--working-directory=<path>] [-e <command> [args...]]
++///
++/// Focus defaults to false. The parent defaults to GHOSTTY_SURFACE_ID, then
++/// the focused surface. --surface-id=0 explicitly uses the focused surface.
++/// The working directory defaults to the caller's current directory. Relative
++/// paths and ~/ are resolved by the caller. --command, --title and
++/// --shell-integration overrides are also supported. All arguments after -e
++/// belong to the child command. --id assigns the NEW pane's ID; duplicates
++/// are rejected. Without --id the server generates a unique nonzero u64.
++///
++/// IDs last for the lifetime of a pane and are exposed as GHOSTTY_SURFACE_ID
++/// inside its process. Success prints the decimal ID followed by a newline.
++/// Success means the pane was added; terminal/process startup is asynchronous.
++/// Requires a running patched GTK instance on the same D-Bus session.
++pub fn run(alloc: std.mem.Allocator) !u8 {
++    return @import("pane.zig").run(alloc, .split);
++}
+diff --git a/test/pane-ipc.py b/test/pane-ipc.py
+new file mode 100644
+index 000000000..6bc442833
+--- /dev/null
++++ b/test/pane-ipc.py
+@@ -0,0 +1,177 @@
++#!/usr/bin/env python3
++"""Exercise pane IPC against an isolated GTK instance.
++
++    dbus-run-session --config-file=test/pane-ipc-bus.conf -- xvfb-run -a python3 test/pane-ipc.py ./zig-out/bin/ghostty
++
++Requires GTK/OpenGL support (software rendering is sufficient). The test starts
++its own application class, uses temporary files, and terminates only its own
++Ghostty process. It also serves as the child process used to inspect pane state.
++"""
++
++import concurrent.futures
++import json
++import os
++from pathlib import Path
++import select
++import shlex
++import subprocess
++import sys
++import tempfile
++import time
++import tty
++
++
++def wait_for(predicate, description, timeout=20):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        value = predicate()
++        if value:
++            return value
++        time.sleep(0.05)
++    raise AssertionError(f"Timed out: {description}")
++
++
++def child():
++    directory, name = Path(sys.argv[2]), sys.argv[3]
++    tty.setraw(sys.stdin.fileno())
++    (directory / f"{name}.json").write_text(json.dumps({
++        "id": int(os.environ["GHOSTTY_SURFACE_ID"], 0),
++        "cwd": os.getcwd(),
++        "argv": sys.argv[4:],
++    }))
++    sys.stdout.write("\x1b[?1004h")  # focus reporting
++    sys.stdout.flush()
++    with (directory / f"{name}.focus").open("ab", buffering=0) as events:
++        while not (directory / f"{name}.close").exists():
++            if select.select([sys.stdin], [], [], 0.05)[0]:
++                events.write(os.read(sys.stdin.fileno(), 4096))
++
++
++def main():
++    binary = str(Path(sys.argv[1]).resolve())
++    script = str(Path(__file__).resolve())
++    app_class = f"com.mitchellh.ghostty.PaneTest.p{os.getpid()}"
++    env = dict(os.environ, GDK_BACKEND="x11", LIBGL_ALWAYS_SOFTWARE="1",
++               GIO_USE_VFS="local", GTK_A11Y="none", GSETTINGS_BACKEND="memory")
++    env.pop("GHOSTTY_SURFACE_ID", None)
++    with tempfile.TemporaryDirectory(prefix="ghostty-pane-ipc-") as temp:
++        root = Path(temp)
++        workdir = root / "working directory"
++        workdir.mkdir()
++        env["XDG_CONFIG_HOME"] = str(root / "config")
++
++        def command(name, *extra):
++            return ["-e", sys.executable, script, "--child", str(root), name, *extra]
++
++        def cli(action, *args, ok=True, child_env=None):
++            result = subprocess.run(
++                [binary, action, f"--class={app_class}", *args],
++                env=child_env or env, capture_output=True, text=True, timeout=15,
++            )
++            assert (result.returncode == 0) == ok, (action, args, result.stdout, result.stderr)
++            return result.stdout.strip()
++
++        def ids():
++            return set(map(int, cli("+list-panes").splitlines()))
++
++        def state(name):
++            path = root / f"{name}.json"
++            def read():
++                try:
++                    return json.loads(path.read_text())
++                except (FileNotFoundError, json.JSONDecodeError):
++                    return None
++            return wait_for(read, f"{name} command startup")
++
++        def focused(name):
++            path = root / f"{name}.focus"
++            return path.exists() and path.read_bytes().endswith(b"\x1b[I")
++
++        with (root / "ghostty.log").open("w+") as log:
++            process = subprocess.Popen([
++                binary, f"--class={app_class}", "--gtk-single-instance=true",
++                "--config-default-files=false", "--shell-integration=none", "--linux-cgroup=never",
++                "--window-save-state=never",
++                "--command=" + shlex.join(command("initial")[1:]),
++            ], env=env, stdout=log, stderr=log)
++            try:
++                initial = state("initial")["id"]
++                assert ids() == {initial}
++                # Explicit focus, ID and working directory; passthrough must
++                # retain both +actions and --options as child arguments.
++                chosen = 123 if initial != 123 else 124
++                output = cli("+split", f"--surface-id={initial}", f"--id={chosen}",
++                             "--direction=right", "--focus=true",
++                             f"--working-directory={workdir}",
++                             *command("chosen", "+split", "--help", "a b"))
++                assert output == str(chosen)
++                received = state("chosen")
++                assert received == {"id": chosen, "cwd": str(workdir),
++                                    "argv": ["+split", "--help", "a b"]}, received
++                assert ids() == {initial, chosen}
++                cli("+focus-pane", f"--id={initial}")
++                wait_for(lambda: focused("initial"), "focus initial pane")
++                auto = int(cli("+split", f"--surface-id={chosen}", "--direction=down",
++                               *command("background")))
++                assert auto not in {0, initial, chosen}
++                assert state("background")["id"] == auto
++                time.sleep(0.3)  # allow GTK rebuild/focus restoration
++                # GTK may emit focus-out/in while rebuilding the widget tree;
++                # the active pane must still be the original one afterwards.
++                assert focused("initial"), ("default split stole focus", (root / "initial.focus").read_bytes())
++                assert not focused("background"), "background pane received focus"
++                cli("+focus-pane", f"--id={auto}")
++                wait_for(lambda: focused("background"), "focus generated ID")
++                assert ids() == {initial, chosen, auto}
++                cli("+split", f"--surface-id={initial}", f"--id={chosen}", ok=False)
++                cli("+focus-pane", "--id=0", ok=False)
++                cli("+focus-pane", "--id=18446744073709551615", ok=False)
++                cli("+split", "--surface-id=18446744073709551615", ok=False)
++                cli("+split", "--direction=diagonal", ok=False)
++                assert ids() == {initial, chosen, auto}
++                # Concurrent clients requesting the same ID: exactly one wins.
++                requested = 456
++                def compete(_):
++                    return subprocess.run([
++                        binary, "+split", f"--class={app_class}",
++                        f"--surface-id={initial}", f"--id={requested}",
++                        "--direction=left", *command("concurrent"),
++                    ], env=env, capture_output=True, text=True, timeout=15)
++                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
++                    results = list(pool.map(compete, range(2)))
++                assert sorted(r.returncode for r in results) == [0, 1]
++                assert state("concurrent")["id"] == requested
++                # Environment targeting and default cwd, plus the fourth direction.
++                target_env = dict(env, GHOSTTY_SURFACE_ID=hex(auto))
++                up = int(cli("+split", "--direction=up", *command("up"), child_env=target_env))
++                assert state("up")["cwd"] == os.getcwd()
++                assert ids() == {initial, chosen, auto, requested, up}
++                # New tabs also receive stable IDs and are listed.
++                cli("+new-tab", f"--surface-id={initial}", *command("tab"))
++                tab = state("tab")["id"]
++                assert tab in ids()
++                cli("+focus-pane", f"--id={auto}")
++                wait_for(lambda: focused("background"), "focus across tabs")
++                (root / "background.close").touch()
++                wait_for(lambda: auto not in ids(), "closed pane removed from list")
++                cli("+focus-pane", f"--id={auto}", ok=False)
++                print("Pane IPC integration checks passed.")
++            except BaseException:
++                log.flush()
++                log.seek(0)
++                print(log.read()[-12000:], file=sys.stderr)
++                raise
++            finally:
++                process.terminate()
++                try:
++                    process.wait(timeout=10)
++                except subprocess.TimeoutExpired:
++                    process.kill()
++                    process.wait()
++
++
++if __name__ == "__main__":
++    if len(sys.argv) > 1 and sys.argv[1] == "--child":
++        child()
++    else:
++        main()
+diff --git a/test/pane-ipc-bus.conf b/test/pane-ipc-bus.conf
+new file mode 100644
+index 000000000..ac2dda410
+--- /dev/null
++++ b/test/pane-ipc-bus.conf
+@@ -0,0 +1,14 @@
++<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
++ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
++<!-- Isolated test bus: deliberately no service directories, so desktop
++     portals, keyrings and user services are never activated by the test. -->
++<busconfig>
++  <type>session</type>
++  <listen>unix:tmpdir=/tmp</listen>
++  <auth>EXTERNAL</auth>
++  <policy context="default">
++    <allow send_destination="*"/>
++    <allow receive_sender="*"/>
++    <allow own="*"/>
++  </policy>
++</busconfig>

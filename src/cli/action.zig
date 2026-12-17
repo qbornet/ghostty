@@ -40,7 +40,12 @@ pub fn detectIter(
             switch (special) {
                 .action => |a| return a,
                 .fallback => |a| fallback = a,
-                .abort_if_no_action => if (pending == null) return null,
+                .abort_if_no_action => {
+                    const action = pending orelse return null;
+                    if (@hasDecl(E, "commandPassthrough")) {
+                        if (action.commandPassthrough()) return action;
+                    }
+                },
             }
         }
 
@@ -274,4 +279,20 @@ test "detect special case abort_if_no_action" {
         const result = try detectIter(Enum, &iter);
         try testing.expect(result == null);
     }
+}
+
+test "pane IPC action detection preserves child arguments after -e" {
+    const E = enum {
+        split,
+        other,
+        pub fn detectSpecialCase(arg: []const u8) ?SpecialCase(@This()) {
+            return if (std.mem.eql(u8, arg, "-e")) .abort_if_no_action else null;
+        }
+        pub fn commandPassthrough(self: @This()) bool {
+            return self == .split;
+        }
+    };
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(std.testing.allocator, "+split -e nvim +other +unknown --help");
+    defer iter.deinit();
+    try std.testing.expectEqual(E.split, (try detectIter(E, &iter)).?);
 }

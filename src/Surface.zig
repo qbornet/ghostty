@@ -482,6 +482,21 @@ pub fn init(
     rt_app: *apprt.runtime.App,
     rt_surface: *apprt.runtime.Surface,
 ) !void {
+    return self.initWithId(alloc, config_original, app, rt_app, rt_surface, null);
+}
+
+/// Initialize with an ID reserved by the runtime before the terminal is
+/// realized. The runtime must ensure that the ID is nonzero and unique.
+pub fn initWithId(
+    self: *Surface,
+    alloc: Allocator,
+    config_original: *const configpkg.Config,
+    app: *App,
+    rt_app: *apprt.runtime.App,
+    rt_surface: *apprt.runtime.Surface,
+    reserved_id: ?u64,
+) !void {
+    if (reserved_id) |id| assert(id != 0);
     // Apply our conditional state. If we fail to apply the conditional state
     // then we log and attempt to move forward with the old config.
     var config_: ?configpkg.Config = config_original.changeConditionalState(
@@ -609,7 +624,7 @@ pub fn init(
     errdefer io_thread.deinit();
 
     self.* = .{
-        .id = id: {
+        .id = reserved_id orelse id: {
             while (true) {
                 const candidate = candidate: {
                     const rng_impl: std.Random.IoSource = .{ .io = global.io() };

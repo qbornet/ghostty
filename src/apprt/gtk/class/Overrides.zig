@@ -11,6 +11,10 @@ const log = std.log.scoped(.gtk_ghostty_overrides);
 const Overrides = @This();
 const ParseError = Allocator.Error || error{ValueRequired};
 
+/// Reserved IPC ID, assigned before the child process starts.
+pane_id: ?u64 = null,
+/// Initial focus before GTK sends its first focus notification.
+initial_focus: bool = true,
 command: ?configpkg.Command,
 shell_integration: ?configpkg.Config.ShellIntegration,
 working_directory: ?[:0]const u8,
