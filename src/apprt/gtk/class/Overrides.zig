@@ -13,6 +13,7 @@ const ParseError = Allocator.Error || error{ValueRequired};
 
 /// Reserved IPC ID, assigned before the child process starts.
 pane_id: ?u64 = null,
+initial_pane: bool = false,
 /// Initial focus before GTK sends its first focus notification.
 initial_focus: bool = true,
 command: ?configpkg.Command,

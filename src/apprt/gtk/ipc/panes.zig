@@ -26,6 +26,10 @@ const xml =
     \\</method>
     \\<method name="Focus"><arg name="id" type="t" direction="in"/></method>
     \\<method name="List"><arg name="ids" type="at" direction="out"/></method>
+    \\<method name="ListDetailed">
+    \\<arg name="executable" type="b" direction="in"/>
+    \\<arg name="panes" type="a(uutbs)" direction="out"/>
+    \\</method>
     \\</interface></node>
 ;
 
@@ -142,7 +146,49 @@ fn methodCall(
     invocation.returnValue(result);
 }
 
+/// Resolve the foreground process group leader, which can change while
+/// the shell is running. An unavailable path must not hide a pane.
+fn executablePath(surface: *Surface, buf: *[std.Io.Dir.max_path_bytes]u8) [:0]const u8 {
+    const core = surface.core() orelse return "";
+    const pid = core.getProcessInfo(.foreground_pid) orelse return "";
+    if (pid == 0) return "";
+    const len = switch (@import("builtin").os.tag) {
+        .linux => blk: {
+            var name: [64]u8 = undefined;
+            const link = std.fmt.bufPrint(&name, "/proc/{d}/exe", .{pid}) catch return "";
+            break :blk std.Io.Dir.readLinkAbsolute(global.io(), link, buf) catch return "";
+        },
+        .freebsd => blk: {
+            const posix = std.posix;
+            var mib = [4]c_int{ posix.CTL.KERN, posix.KERN.PROC, posix.KERN.PROC_PATHNAME, @intCast(pid) };
+            var size: usize = buf.len;
+            if (posix.system.sysctl(&mib, mib.len, buf, &size, null, 0) != 0 or size == 0) return "";
+            break :blk size - 1;
+        },
+        else => return "",
+    };
+    if (len >= buf.len or !std.unicode.utf8ValidateSlice(buf[0..len])) return "";
+    buf[len] = 0;
+    return buf[0..len :0];
+}
+
 fn dispatch(app: *Application, method: []const u8, parameters: *glib.Variant) !*glib.Variant {
+    if (std.mem.eql(u8, method, "ListDetailed")) {
+        var executable: c_int = 0;
+        parameters.get("(b)", &executable);
+        const ty = glib.VariantType.new("a(uutbs)");
+        defer ty.free();
+        const panes = glib.VariantBuilder.new(ty);
+        defer panes.unref();
+        var it = Iterator.init();
+        while (it.next()) |entry| {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path: [:0]const u8 = if (executable != 0) executablePath(entry.surface, &buf) else "";
+            // next() has advanced the page index to the one-based tab number.
+            panes.addValue(glib.Variant.new("(uutbs)", entry.window.as(gtk.ApplicationWindow).getId(), @as(u32, @intCast(it.tab_index)), entry.surface.paneId(), @as(c_int, @intFromBool(entry.surface.isInitialPane())), path.ptr));
+        }
+        return glib.Variant.new("(@a(uutbs))", panes.end());
+    }
     if (std.mem.eql(u8, method, "List")) {
         const ty = glib.VariantType.new("at");
         defer ty.free();
@@ -199,10 +245,11 @@ fn dispatch(app: *Application, method: []const u8, parameters: *glib.Variant) !*
 pub fn run(alloc: std.mem.Allocator, mode: Options.Mode, opts: Options, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !u8 {
     var dbus = try DBus.init(alloc, if (opts.class) |c| .{ .class = c } else .detect, "");
     defer dbus.deinit(alloc);
+    const detailed = opts.tree or opts.json or opts.executable;
     const method: [:0]const u8 = switch (mode) {
         .split => "Split",
         .focus => "Focus",
-        .list => "List",
+        .list => if (detailed) "ListDetailed" else "List",
     };
     const parameters = switch (mode) {
         .split => split: {
@@ -214,14 +261,14 @@ pub fn run(alloc: std.mem.Allocator, mode: Options.Mode, opts: Options, stdout: 
             break :split glib.Variant.new("(ttsb@as)", opts.@"surface-id" orelse 0, opts.id orelse 0, @as([*:0]const u8, @tagName(opts.direction)), @as(c_int, @intFromBool(opts.focus)), arguments.end());
         },
         .focus => glib.Variant.new("(t)", opts.id.?),
-        .list => glib.Variant.new("()"),
+        .list => if (detailed) glib.Variant.new("(b)", @as(c_int, @intFromBool(opts.executable))) else glib.Variant.new("()"),
     };
     var err: ?*glib.Error = null;
     defer if (err) |e| e.free();
     const reply_type = glib.VariantType.new(switch (mode) {
         .split => "(t)",
         .focus => "()",
-        .list => "(at)",
+        .list => if (detailed) "(a(uutbs))" else "(at)",
     });
     defer reply_type.free();
     const reply = dbus.dbus.callSync(dbus.bus_name, dbus.object_path, interface, method, parameters, reply_type, .{ .no_auto_start = true }, 10000, null, &err) orelse {
@@ -241,6 +288,21 @@ pub fn run(alloc: std.mem.Allocator, mode: Options.Mode, opts: Options, stdout: 
             defer ids.unref();
             var it: glib.VariantIter = undefined;
             _ = it.init(ids);
+            if (detailed) {
+                var listing: @import("../../../cli/pane_listing.zig") = .{ .out = stdout, .json = opts.json, .executable = opts.executable };
+                while (it.nextValue()) |row| {
+                    defer row.unref();
+                    var window: u32 = undefined;
+                    var tab: u32 = undefined;
+                    var id: u64 = undefined;
+                    var initial: c_int = undefined;
+                    var path: [*:0]const u8 = undefined;
+                    row.get("(uutb&s)", &window, &tab, &id, &initial, &path);
+                    try listing.add(window, tab, id, initial != 0, std.mem.span(path));
+                }
+                try listing.finish();
+                return 0;
+            }
             while (it.nextValue()) |id| {
                 defer id.unref();
                 try stdout.print("{d}\n", .{id.getUint64()});

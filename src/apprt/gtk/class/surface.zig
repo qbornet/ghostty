@@ -589,6 +589,7 @@ pub const Surface = extern struct {
 
     const Private = struct {
         pane_id: u64 = 0,
+        initial_pane: bool = false,
         /// The configuration that this surface is using.
         config: ?*Config = null,
 
@@ -788,6 +789,7 @@ pub const Surface = extern struct {
         const alloc = Application.default().allocator();
         const priv: *Private = self.private();
         priv.pane_id = overrides.pane_id orelse @import("../ipc/panes.zig").newId();
+        priv.initial_pane = overrides.initial_pane;
         priv.focused = overrides.initial_focus;
         priv.overrides = .{
             .command = if (overrides.command) |c| c.clone(alloc) catch null else null,
@@ -799,6 +801,11 @@ pub const Surface = extern struct {
 
     pub fn paneId(self: *Self) u64 {
         return self.private().pane_id;
+    }
+
+    /// Creation history is independent of split order and focus.
+    pub fn isInitialPane(self: *Self) bool {
+        return self.private().initial_pane;
     }
 
     pub fn core(self: *Self) ?*CoreSurface {

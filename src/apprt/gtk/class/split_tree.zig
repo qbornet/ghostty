@@ -233,6 +233,7 @@ pub const SplitTree = extern struct {
         // Create our new surface.
         const surface: *Surface = .new(.{
             .pane_id = overrides.pane_id,
+            .initial_pane = self.getTree() == null,
             .initial_focus = focus,
             .command = overrides.command,
             .shell_integration = overrides.shell_integration,

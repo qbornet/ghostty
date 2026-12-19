@@ -24,6 +24,14 @@ ghostty +split --direction=down --id=123 --focus=true \
 # List all current pane IDs across all windows and tabs, one per line.
 ghostty +list-panes
 
+# Group panes by window and tab. Mark the initial pane with an asterisk.
+ghostty +list-panes --tree
+ghostty +list-panes --tree --executable
+
+# Select an editor in tab 2 of window 1 by its exact decimal ID.
+ghostty +list-panes --json --executable |
+  jq -r '.[] | select(.window == 1 and .tab == 2 and .executable == "/usr/bin/nvim") | .id'
+
 # Split a specific pane, even when it is not the active pane.
 ghostty +split --surface-id=123 --direction=left -e sh
 ```
@@ -60,22 +68,46 @@ application restarts. A successful split reply means the pane was added to
 the layout; GTK terminal initialization and command startup happen
 asynchronously. It does not report whether the child command later succeeds.
 
-Successful `+split` and `+list-panes` write only decimal IDs to stdout;
+Successful `+split` and plain `+list-panes` write only decimal IDs to stdout;
 `+focus-pane` writes nothing. Errors go to stderr with nonzero exit status.
+
+## Detailed listings
+
+`--tree` and `--json` are mutually exclusive. Window numbers are GTK window
+IDs. Tab numbers start at 1 in each window and reflect the current tab order.
+Use the pane ID with `+focus-pane --id` or `+split --surface-id` after selecting
+a pane. The asterisk marks the pane created with the tab, even after a left
+or upward split. Closing it leaves the remaining panes unmarked.
+
+`--executable` implies `--tree` unless combined with `--json`. It queries the
+foreground process group leader at listing time. This can be the shell,
+an interpreter, or one member of a pipeline. The OS may resolve symlinks.
+Pending panes and unavailable paths display `?` in the tree and `null` in JSON.
+Without this flag the executable field is omitted and no process lookup runs.
+
+JSON returns an array with one record per pane. IDs are decimal strings
+to preserve all 64 bits in clients such as JavaScript.
+
+```json
+[{"window":1,"tab":1,"id":"123","initial":true,"executable":"/usr/bin/zsh"}]
+```
 
 ## Build and verification
 
-Build with `zig build` in the repository's dependency environment, or on Nix:
+Build with `zig build` in the repository's dependency environment. On Nix,
+use the flake to isolate the build from older system GTK libraries.
 
 ```sh
-nix develop -c zig build -Doptimize=Debug
+nix build . --out-link zig-out/pane-result
 ```
 
-Restart Ghostty using the resulting `zig-out/bin/ghostty` before using the new
+Restart Ghostty using `zig-out/bin/ghostty` (or `zig-out/pane-result/bin/ghostty`
+for the Nix build) before using the new
 commands. Do not mix the patched CLI with an unpatched running instance.
 
 ```sh
 zig test src/cli/pane_options.zig
+zig test src/cli/pane_listing.zig
 zig test src/cli/action.zig
 zig build test -Dtest-filter='pane IPC'
 
@@ -86,7 +118,9 @@ dbus-run-session --config-file=test/pane-ipc-bus.conf -- xvfb-run -a python3 tes
 The integration test creates its own application class and temporary files. It
 checks creation, all directions, command argv, working directory, child ID,
 focus preservation, explicit focus, cross-tab focus, listing, duplicate IDs,
-concurrent requests, unknown IDs, and removal on close.
+concurrent requests, unknown IDs, and removal on close. It also checks grouping
+across windows and tabs, initial pane markers after splits and closure, JSON
+IDs, and Linux executable paths.
 
 ## D-Bus protocol
 
@@ -96,6 +130,8 @@ GApplication object path. Methods execute on the GTK main thread:
 - `Split(t target, t id, s direction, b focus, as arguments) -> (t id)`
 - `Focus(t id) -> ()`
 - `List() -> (at ids)`
+- `ListDetailed(b executable) -> (a(uutbs) panes)` with window ID, tab number,
+  pane ID, initial flag, and executable path (empty when unavailable or omitted).
 
 Zero `target` selects the focused surface; zero `id` requests generation.
 Server errors use `com.mitchellh.ghostty.Panes1.Error`. Requests are serialized

@@ -150,6 +150,40 @@ def main():
                 cli("+new-tab", f"--surface-id={initial}", *command("tab"))
                 tab = state("tab")["id"]
                 assert tab in ids()
+                second = int(cli("+split", f"--surface-id={tab}", "--direction=left",
+                                 *command("second")))
+                assert state("second")["id"] == second
+
+                def details(*args):
+                    rows = json.loads(cli("+list-panes", "--json", *args))
+                    assert all(isinstance(row["id"], str) for row in rows)
+                    assert len(rows) == len(ids())
+                    return {int(row["id"]): row for row in rows}
+
+                panes = details()
+                assert set(panes) == ids()
+                assert all("executable" not in p for p in panes.values())
+                assert len({p["window"] for p in panes.values()}) == 1
+                assert {i for i, p in panes.items() if p["initial"]} == {initial, tab}
+                assert {i for i, p in panes.items() if p["tab"] == 2} == {tab, second}
+                assert all(panes[i]["tab"] == 1 for i in (initial, chosen, auto, requested, up))
+                tree = cli("+list-panes", "--tree")
+                assert f"Pane {tab} *" in tree.split("Tab 2\n")[1]
+                assert tree.count(" *") == 2
+                if sys.platform.startswith("linux"):
+                    path = str(Path(sys.executable).resolve())
+                    assert details("--executable")[second]["executable"] == path
+                    assert path in cli("+list-panes", "--executable")
+                (root / "tab.close").touch()
+                wait_for(lambda: tab not in ids(), "initial pane closed")
+                remaining = details()[second]
+                assert remaining["tab"] == 2 and not remaining["initial"]
+                cli("+new-window", *command("other-window"))
+                other = state("other-window")["id"]
+                windows = details()
+                assert windows[other]["window"] != windows[initial]["window"]
+                assert windows[other]["tab"] == 1 and windows[other]["initial"]
+                assert cli("+list-panes", "--tree").count("Window ") == 2
                 cli("+focus-pane", f"--id={auto}")
                 wait_for(lambda: focused("background"), "focus across tabs")
                 (root / "background.close").touch()

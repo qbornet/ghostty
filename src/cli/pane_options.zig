@@ -9,6 +9,9 @@ id: ?u64 = null,
 @"surface-id": ?u64 = null,
 direction: Direction = .right,
 focus: bool = false,
+tree: bool = false,
+json: bool = false,
+executable: bool = false,
 _arguments: std.ArrayList([:0]const u8) = .empty,
 _working_directory: ?[:0]const u8 = null,
 
@@ -41,6 +44,15 @@ pub fn parse(alloc: std.mem.Allocator, mode: Mode, iter: anytype) !Options {
         } else if (std.mem.cutPrefix(u8, arg, "--id=")) |value| {
             if (mode == .list) return error.InvalidOption;
             result.id = try parseId(value);
+        } else if (mode == .list) {
+            if (std.mem.eql(u8, arg, "--tree")) {
+                result.tree = true;
+            } else if (std.mem.eql(u8, arg, "--json")) {
+                result.json = true;
+            } else if (std.mem.eql(u8, arg, "--executable")) {
+                result.executable = true;
+            } else return error.InvalidOption;
+            if (result.tree and result.json) return error.InvalidOption;
         } else if (mode == .split) {
             if (std.mem.cutPrefix(u8, arg, "--surface-id=")) |value| {
                 result.@"surface-id" = try std.fmt.parseUnsigned(u64, value, 0);
@@ -95,6 +107,17 @@ test "pane IPC defaults and command argument boundaries" {
     const defaults = try parseTest(arena.allocator(), .split, &.{});
     try std.testing.expectEqual(Direction.right, defaults.direction);
     try std.testing.expectEqual(@as(?u64, null), defaults.id);
+}
+
+test "pane IPC detailed listing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const opts = try parseTest(alloc, .list, &.{ "+list-panes", "--tree", "--executable" });
+    try std.testing.expect(opts.tree and opts.executable and !opts.json);
+    try std.testing.expect((try parseTest(alloc, .list, &.{"--json"})).json);
+    try std.testing.expectError(error.InvalidOption, parseTest(alloc, .list, &.{ "--json", "--tree" }));
+    try std.testing.expectError(error.InvalidOption, parseTest(alloc, .split, &.{"--executable"}));
 }
 
 test "pane IPC target and explicit focus" {
